@@ -6,7 +6,9 @@ name: redis-aof-backup-console
 
 services:
   redis:
-    image: redis:7
+    # 固定 Redis 7.4 代际（>= 7.2 即支持 WAITAOF；本轮实测二进制为 7.4.12）。
+    # 重启前“回执落盘核对”依赖 WAITAOF 等待本机 AOF fsync 覆盖确认。
+    image: redis:7.4
     container_name: rab-redis
     restart: unless-stopped
     # 使用自带配置：开启 Redis 7 多部分 AOF（manifest + base.rdb + incr.aof），
@@ -47,8 +49,8 @@ services:
       # 备份恢复点与 Flask 回执台账
       BACKUP_DIR: /backups
       DATA_DIR: /app/data
-      # web 镜像基于 redis:7，容器内 redis-server 与 redis 服务同版本，
-      # 用于启动独立的校验/恢复 Redis 实例。
+      # web 镜像基于 redis:7.4（与 redis 服务同代，且自带支持 WAITAOF 的
+      # redis-server），容器内用于启动独立的校验/恢复 Redis 实例。
       REDIS_SERVER_BIN: redis-server
       RECOVERY_PORT: "6390"
       SEAL_MAX_ATTEMPTS: "3"
@@ -59,6 +61,12 @@ services:
       SEAL_CAPTURE_DELAY_MS: "0"
       # 故障注入演练开关（页面“演练”卡片使用）
       ENABLE_FAULT_INJECT: "1"
+      # 重启前回执落盘核对（WAITAOF）：页面填写的最长等待默认 10s、封顶 120s
+      # （必须小于 gunicorn --timeout 240s）；故障后 run_id 探测窗口 6s。
+      AOF_CONFIRM_DEFAULT_WAIT_MS: "10000"
+      AOF_CONFIRM_MIN_WAIT_MS: "50"
+      AOF_CONFIRM_MAX_WAIT_MS: "120000"
+      AOF_CONFIRM_PROBE_SECONDS: "6"
     ports:
       - "8000:8000"
       # 用当前恢复点启动的独立恢复 Redis（固定端口，便于 redis-cli 直连核对）

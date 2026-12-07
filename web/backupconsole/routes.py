@@ -4,7 +4,7 @@ import time
 
 from flask import Blueprint, jsonify, render_template, request
 
-from . import config, redis_ops
+from . import aof_confirm, config, redis_ops
 from .faults import faults
 from .ledger import now_iso
 from .recovery import recovery_manager
@@ -132,7 +132,50 @@ def create_record():
 @bp.get("/api/receipts")
 def list_receipts():
     limit = min(int(request.args.get("limit", 50)), 200)
-    return jsonify({"receipts": ledger.receipts(limit=limit)})
+    receipts = ledger.receipts(limit=limit)
+    latest = ledger.latest_aof_checks()
+    for item in receipts:
+        item["latest_check"] = latest.get(item["seq"])
+    return jsonify({"receipts": receipts})
+
+
+# ---------------------------------------------------------------- 重启前 AOF 落盘核对（WAITAOF）
+
+@bp.post("/api/aof-confirm")
+def aof_confirm_check():
+    """选一条回执 + 最长等待时间，核对线上记录并等待本机 AOF 刷盘确认。
+
+    这是一次同步核对（阻塞到 WAITAOF 返回或所填时限到期）；多个标签页可并发
+    调用，gunicorn gthread 各占一线程/独立 Redis 连接。三类结论均以 HTTP 200
+    返回（verdict=confirmed/mismatch/unconfirmed），只有参数错误/回执不存在
+    才返回 4xx —— 超时、断线、重启是“核对结果”而不是请求错误。
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        seq = int(body.get("seq"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "请选择要核对的回执（seq 为整数序号）"}), 400
+    if seq < 1:
+        return jsonify({"error": "回执序号必须为正整数"}), 400
+    try:
+        max_wait_ms = aof_confirm.parse_wait_from_body(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    try:
+        check = aof_confirm.run_confirmation(ledger, seq, max_wait_ms)
+    except aof_confirm.ReceiptNotFound:
+        return jsonify({"error": f"回执台账中不存在序号 {seq} 的回执，请刷新回执列表"}), 404
+    return jsonify({"check": check})
+
+
+@bp.get("/api/aof-confirm/checks")
+def aof_confirm_history():
+    """最近的落盘核对记录（审计/页面历史表）。"""
+    try:
+        limit = min(max(int(request.args.get("limit", 20)), 1), 100)
+    except (TypeError, ValueError):
+        limit = 20
+    return jsonify({"checks": ledger.aof_checks(limit=limit)})
 
 
 @bp.get("/api/records")

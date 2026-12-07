@@ -5,6 +5,7 @@
 因此校验不依赖线上 Redis（封存期间线上仍在写入也不影响截点判定）。
 """
 import hashlib
+import json
 import sqlite3
 import threading
 from datetime import datetime
@@ -47,6 +48,26 @@ class Ledger:
                     created_at   TEXT NOT NULL,
                     finished_at  TEXT
                 );
+                CREATE TABLE IF NOT EXISTS aof_checks (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    seq             INTEGER NOT NULL,
+                    verdict         TEXT NOT NULL,
+                    reason          TEXT NOT NULL,
+                    max_wait_ms     INTEGER NOT NULL,
+                    waited_ms       REAL,
+                    elapsed_ms      REAL,
+                    local_acks      INTEGER,
+                    replica_acks    INTEGER,
+                    redis_version   TEXT,
+                    run_id_before   TEXT,
+                    run_id_after    TEXT,
+                    receipt_sha256  TEXT,
+                    live_sha256     TEXT,
+                    message         TEXT,
+                    stages_json     TEXT,
+                    created_at      TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_aof_checks_seq ON aof_checks(seq, id);
                 """
             )
             self._conn.commit()
@@ -91,6 +112,100 @@ class Ledger:
     def receipt_count(self) -> int:
         with self._lock:
             return self._conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0]
+
+    def get_receipt(self, seq: int):
+        """按原序号取一条回执（含最终载荷与 sha256）；不存在返回 None。"""
+        with self._lock:
+            r = self._conn.execute(
+                """
+                SELECT seq, message, payload_json, payload_sha256,
+                       created_at, created_ts, wait_ms
+                FROM receipts WHERE seq = ?
+                """,
+                (int(seq),),
+            ).fetchone()
+        return dict(r) if r is not None else None
+
+    def add_aof_check(self, check: dict) -> int:
+        """持久化一次落盘核对结论（审计/页面最近核对列表），返回自增 id。"""
+        stages = check.get("stages") or []
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO aof_checks
+                    (seq, verdict, reason, max_wait_ms, waited_ms, elapsed_ms,
+                     local_acks, replica_acks, redis_version, run_id_before,
+                     run_id_after, receipt_sha256, live_sha256, message,
+                     stages_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(check["seq"]),
+                    check.get("verdict", ""),
+                    check.get("reason", ""),
+                    int(check.get("max_wait_ms", 0)),
+                    check.get("waited_ms"),
+                    check.get("elapsed_ms"),
+                    (check.get("waitaof") or {}).get("local"),
+                    (check.get("waitaof") or {}).get("replicas"),
+                    check.get("redis_version"),
+                    check.get("run_id_before"),
+                    check.get("run_id_after"),
+                    check.get("receipt_sha256"),
+                    check.get("live_sha256"),
+                    check.get("message"),
+                    json.dumps(stages, ensure_ascii=False),
+                    check.get("created_at") or now_iso(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def aof_checks(self, limit: int = 20) -> list:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, seq, verdict, reason, max_wait_ms, waited_ms, elapsed_ms,
+                       local_acks, replica_acks, redis_version, run_id_before,
+                       run_id_after, receipt_sha256, live_sha256, message,
+                       stages_json, created_at
+                FROM aof_checks ORDER BY id DESC LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["stages"] = json.loads(item.pop("stages_json") or "[]")
+            except (json.JSONDecodeError, TypeError):
+                item["stages"] = []
+                item.pop("stages_json", None)
+            out.append(item)
+        return out
+
+    def latest_aof_checks(self) -> dict:
+        """{seq: 该序号最近一次核对记录摘要}，用于回执表行内状态徽标。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT c.* FROM aof_checks c
+                JOIN (SELECT seq, MAX(id) AS mid FROM aof_checks GROUP BY seq) m
+                  ON c.id = m.mid
+                """
+            ).fetchall()
+        result = {}
+        for r in rows:
+            item = dict(r)
+            item.pop("stages_json", None)
+            result[int(item["seq"])] = {
+                "id": item["id"],
+                "verdict": item["verdict"],
+                "reason": item["reason"],
+                "waited_ms": item["waited_ms"],
+                "created_at": item["created_at"],
+            }
+        return result
 
     def max_seq(self):
         with self._lock:

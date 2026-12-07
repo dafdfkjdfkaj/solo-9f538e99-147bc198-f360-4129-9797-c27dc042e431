@@ -49,6 +49,15 @@ INSTANCE_START_TIMEOUT = _int("INSTANCE_START_TIMEOUT", 25)
 # 被复制的 AOF，从而确定性覆盖“截点对齐剔除越界记录”分支。
 CAPTURE_DELAY_MS = _int("SEAL_CAPTURE_DELAY_MS", 0)
 
+# 重启前“回执落盘核对”（WAITAOF）：页面填写的最长等待时间。
+# 单次核对是一个同步阻塞请求（gunicorn gthread 多线程，多个标签页可并发），
+# 上限必须小于 gunicorn --timeout（Dockerfile 为 240s），这里封顶 120s。
+AOF_CONFIRM_DEFAULT_WAIT_MS = _int("AOF_CONFIRM_DEFAULT_WAIT_MS", 10_000)
+AOF_CONFIRM_MIN_WAIT_MS = _int("AOF_CONFIRM_MIN_WAIT_MS", 50)
+AOF_CONFIRM_MAX_WAIT_MS = _int("AOF_CONFIRM_MAX_WAIT_MS", 120_000)
+# 等待 Redis 故障后探测 run_id/重启的最长时间（断线/重启分类用）
+AOF_CONFIRM_PROBE_SECONDS = float(os.environ.get("AOF_CONFIRM_PROBE_SECONDS", "6"))
+
 ENABLE_FAULT_INJECT = os.environ.get("ENABLE_FAULT_INJECT", "1") not in (
     "0",
     "false",

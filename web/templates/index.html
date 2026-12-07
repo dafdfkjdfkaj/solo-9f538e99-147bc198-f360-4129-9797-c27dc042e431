@@ -64,14 +64,15 @@
           <button type="submit" class="btn btn-primary" id="appendBtn">追加记录</button>
         </form>
         <div class="hint">每条记录通过 Lua 脚本原子完成 <code>INCR sample:seq</code> 与 <code>SET sample:rec:&lt;n&gt;</code>，
-          序号即“已确认序号”；回执含服务端等候时间。</div>
+          序号即“已确认序号”；回执含服务端等候时间。点每行“核对”可把该回执送入下方
+          <b>④ 重启前落盘核对（WAITAOF）</b>。</div>
         <div class="table-wrap">
           <table class="data-table" id="receiptsTable">
             <thead>
-              <tr><th style="width:64px">序号</th><th>内容</th><th style="width:170px">写入时间</th><th style="width:110px">等候</th></tr>
+              <tr><th style="width:64px">序号</th><th>内容</th><th style="width:170px">写入时间</th><th style="width:100px">等候</th><th style="width:132px">落盘核对</th></tr>
             </thead>
             <tbody id="receiptsBody">
-              <tr><td colspan="4" class="muted center">暂无记录</td></tr>
+              <tr><td colspan="5" class="muted center">暂无记录</td></tr>
             </tbody>
           </table>
         </div>
@@ -129,10 +130,52 @@
     </div>
   </div>
 
+  <!-- 重启前落盘核对（WAITAOF） -->
+  <section class="card aof-confirm-card" id="aofConfirmCard">
+    <div class="card-head">
+      <h2>④ 计划重启 Redis 前 · 回执落盘核对（WAITAOF 本机 AOF）</h2>
+      <span class="tag tag-idle" id="aofCapabilityTag">WAITAOF 能力检测中…</span>
+    </div>
+    <div class="pipeline-hint">
+      选一条写入回执并填写<b>最长等待时间</b>：后端按回执的<b>原序号</b>读取线上
+      <code>sample:rec:&lt;n&gt;</code>，与回执<b>原载荷逐字节核对</b>——
+      <b>记录缺失</b>或<b>同号异值</b>都显示“不符”；核对一致后，在同一连接上写刷盘屏障并执行
+      <code>WAITAOF 1 0 &lt;ms&gt;</code>，取得<b>覆盖这条记录</b>的 Redis 本机 AOF 刷盘确认后才显示
+      <b>已落盘</b>。超时、断线或 Redis 在确认途中重启，本次显示<b>未确认</b>，重查时从头重新核对。
+      两张页面可同时查，各按所填时限结束等待，期间照常追加样例。
+    </div>
+    <div class="aof-confirm-controls">
+      <label class="aof-field">选择回执
+        <select id="aofReceiptSelect" class="select"></select>
+      </label>
+      <label class="aof-field aof-wait-field">最长等待
+        <span class="aof-wait-input">
+          <input id="aofWaitSeconds" type="number" min="1" max="120" step="1" value="10" inputmode="numeric">
+          <span>秒</span>
+        </span>
+      </label>
+      <button class="btn btn-primary" id="aofConfirmBtn" type="button">核对落盘</button>
+      <span class="aof-elapsed" id="aofConfirmTimer"></span>
+    </div>
+    <div id="aofResult" class="aof-result muted">
+      尚未核对：从上方下拉框选择回执，或点回执表每行的“核对”按钮；填写最长等待秒数后点击“核对落盘”。
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" id="aofHistoryTable">
+        <thead>
+          <tr><th style="width:150px">核对时间</th><th style="width:64px">回执</th><th style="width:104px">结论</th><th>原因与 WAITAOF 详情</th><th style="width:110px">等待耗时</th></tr>
+        </thead>
+        <tbody id="aofHistoryBody">
+          <tr><td colspan="5" class="muted center">暂无核对记录</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <!-- 恢复演练 -->
   <section class="card">
     <div class="card-head">
-      <h2>④ 用备份启动独立 Redis 恢复</h2>
+      <h2>⑤ 用备份启动独立 Redis 恢复</h2>
       <div class="recovery-controls">
         <select id="backupSelect" class="select"></select>
         <button class="btn btn-primary" id="recoveryStartBtn" type="button">启动独立 Redis 恢复</button>
@@ -174,11 +217,11 @@
   </section>
 
   <footer class="footer">
-    <span>Redis 7 MP-AOF（appendonly.aof.manifest + *.base.rdb + *.incr.aof）</span>
+    <span>Redis 7 MP-AOF（appendonly.aof.manifest + *.base.rdb + *.incr.aof）· WAITAOF 本机刷盘核对</span>
     <span>·</span>
     <span>docker compose up -d --build → http://localhost:8000</span>
     <span>·</span>
-    <span>自测脚本：scripts/selftest.py</span>
+    <span>自测脚本：scripts/selftest.py · scripts/aof_confirm_selftest.py</span>
   </footer>
 </main>
 

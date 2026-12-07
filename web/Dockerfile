@@ -1,7 +1,9 @@
 # 备份台 Web 镜像。
-# 关键：基于官方 redis:7 镜像，使容器内用于“独立校验/恢复”的 redis-server
-# 与 Compose 中线上 redis 服务为同一版本，MP-AOF 清单与 RDB 基础文件格式完全兼容。
-FROM redis:7
+# 关键：基于官方 redis:7.4 镜像（Redis 7.2+ 提供 WAITAOF，7.4 与线上 redis 服务
+# 同代），使容器内用于“独立校验/恢复”的 redis-server 与 Compose 中线上 redis
+# 服务为同一大版本，MP-AOF 清单与 RDB 基础文件格式完全兼容，且新功能的
+# WAITAOF 本机刷盘确认在镜像内同样可用。
+FROM redis:7.4
 
 # Flask / redis-py / gunicorn 直接使用 Debian 官方包，构建时只依赖 apt 源，
 # 代码同时兼容 Flask 2.2（bookworm 自带）与本地 venv 的 Flask 3。

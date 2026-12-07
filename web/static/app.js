@@ -229,6 +229,7 @@ async function refreshStatus() {
   renderSealMini(data.active_seal);
   renderFaults(data.faults);
   renderRecoveryStatus(data.recovery);
+  renderAofCapability(data.redis);
   $("#writeModeTag").textContent = data.active_seal ? "封存中：写入正常受理" : "封存期间仍可写入";
   if (data.active_seal) {
     if (!sealPollTimer) startSealPolling(data.active_seal.seal_id);
@@ -245,32 +246,132 @@ function renderFaults(f) {
 
 /* ---------------- 回执 / 记录 ---------------- */
 
-async function refreshReceipts() {
-  try {
-    const data = await api("/api/receipts?limit=30");
-    const body = $("#receiptsBody");
-    if (!data.receipts.length) {
-      body.innerHTML = `<tr><td colspan="4" class="muted center">暂无记录</td></tr>`;
-      return;
-    }
-    body.innerHTML = data.receipts.map((r) => `
-      <tr>
-        <td><span class="seq-badge">${r.seq}</span></td>
-        <td><div class="msg-cell" title="${esc(r.message)}">${esc(r.message)}</div></td>
-        <td class="time-cell">${fmtTime(r.created_at)}</td>
-        <td><span class="${waitClass(r.wait_ms)}">${fmtMs(r.wait_ms)}</span></td>
-      </tr>`).join("");
-  } catch (err) { /* 轮询静默 */ }
+const AOF_VERDICT_META = {
+  confirmed: { text: "已落盘", cls: "tag-ok", banner: "aof-banner-ok", icon: "✓" },
+  mismatch: { text: "不符", cls: "tag-danger", banner: "aof-banner-bad", icon: "✗" },
+  unconfirmed: { text: "未确认", cls: "tag-warn", banner: "aof-banner-warn", icon: "?" },
+};
+
+const AOF_REASON_TEXT = {
+  ok: "已取得覆盖该记录的 Redis 本机 AOF 刷盘确认（WAITAOF）",
+  missing: "按原序号读取线上记录：记录缺失",
+  payload_mismatch: "同号异值：线上载荷与回执原载荷不一致",
+  timeout: "超过所填最长等待时间，仍未取得本机刷盘确认",
+  disconnected: "等待期间与 Redis 的连接断线",
+  restarted: "Redis 在确认途中重启（run_id 变化）",
+  unreachable: "线上 Redis 不可达",
+  unsupported: "线上 Redis 不支持 WAITAOF（需要 Redis 7.2+）",
+  bad_reply: "WAITAOF 返回结构无法识别",
+  error: "核对过程发生异常",
+  receipt_not_found: "回执台账中没有该序号",
+};
+
+function aofVerdictTag(check, withReason = false) {
+  if (!check || !check.verdict) return "";
+  const meta = AOF_VERDICT_META[check.verdict] || AOF_VERDICT_META.unconfirmed;
+  const reason = withReason && check.reason && check.reason !== "ok"
+    ? ` · ${esc(AOF_REASON_TEXT[check.reason] || check.reason)}`
+    : "";
+  return `<span class="tag ${meta.cls} aof-verdict-tag">${meta.icon} ${meta.text}</span>${reason}`;
 }
+
+let aofSelectedSeq = null;
+let aofInFlight = false;
+let aofElapsedTimer = null;
+let aofStartedAt = 0;
+
+function populateAofReceiptSelect(receipts) {
+  const select = $("#aofReceiptSelect");
+  if (!select) return;
+  const previous = aofSelectedSeq != null ? String(aofSelectedSeq) : select.value;
+  if (!receipts.length) {
+    select.innerHTML = `<option value="">（暂无回执，请先追加记录）</option>`;
+    aofSelectedSeq = null;
+    return;
+  }
+  select.innerHTML = receipts.map((r) => {
+    const msg = (r.message || "").length > 26 ? r.message.slice(0, 26) + "…" : (r.message || "（空内容）");
+    return `<option value="${r.seq}">#${r.seq} · ${esc(msg)} · ${fmtTime(r.created_at)}</option>`;
+  }).join("");
+  const wanted = receipts.some((r) => String(r.seq) === String(previous))
+    ? String(previous)
+    : String(receipts[0].seq);
+  select.value = wanted;
+  aofSelectedSeq = Number(wanted);
+}
+
+function selectAofReceipt(seq, { scroll = false } = {}) {
+  const n = Number(seq);
+  if (!Number.isInteger(n) || n < 1) return;
+  aofSelectedSeq = n;
+  const select = $("#aofReceiptSelect");
+  if (select && Array.from(select.options).some((o) => o.value === String(n))) {
+    select.value = String(n);
+  } else {
+    // 下拉列表只保留最近 30 条；仍允许直接以序号发起（后端台账可查）
+    if (select) select.innerHTML = `<option value="${n}">#${n}（最近列表外回执）</option>`;
+    if (select) select.value = String(n);
+  }
+  if (scroll) {
+    $("#aofConfirmCard").scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(() => $("#aofWaitSeconds").focus({ preventScroll: true }), 350);
+  }
+  if (!aofInFlight) {
+    $("#aofResult").className = "aof-result muted";
+    $("#aofResult").textContent = `已选择回执 #${n}：填写最长等待秒数后点击“核对落盘”。`;
+  }
+}
+
+async function refreshReceipts() {
+  let data;
+  try {
+    data = await api("/api/receipts?limit=30");
+  } catch (err) { /* 轮询静默 */ return; }
+  const body = $("#receiptsBody");
+  if (!data.receipts.length) {
+    body.innerHTML = `<tr><td colspan="5" class="muted center">暂无记录</td></tr>`;
+    populateAofReceiptSelect([]);
+    return;
+  }
+  body.innerHTML = data.receipts.map((r) => `
+    <tr>
+      <td><span class="seq-badge">${r.seq}</span></td>
+      <td><div class="msg-cell" title="${esc(r.message)}">${esc(r.message)}</div></td>
+      <td class="time-cell">${fmtTime(r.created_at)}</td>
+      <td><span class="${waitClass(r.wait_ms)}">${fmtMs(r.wait_ms)}</span></td>
+      <td>
+        <div class="aof-row-cell">
+          <button class="btn btn-ghost btn-sm aof-pick-btn" type="button" data-aof-pick="${r.seq}">核对落盘</button>
+          ${r.latest_check ? `<span class="aof-row-badge">${aofVerdictTag(r.latest_check)}</span>` : `<span class="muted aof-row-none">未核对</span>`}
+        </div>
+      </td>
+    </tr>`).join("");
+  populateAofReceiptSelect(data.receipts);
+  refreshAofHistory();
+}
+
+/* 回执表 / 最新回执卡中的“核对”按钮（事件委托，重渲染后依然有效） */
+document.addEventListener("click", (ev) => {
+  const pick = ev.target.closest && ev.target.closest("[data-aof-pick]");
+  if (pick) {
+    selectAofReceipt(pick.getAttribute("data-aof-pick"), { scroll: true });
+  }
+});
+
+$("#aofReceiptSelect").addEventListener("change", (ev) => {
+  aofSelectedSeq = Number(ev.target.value) || null;
+});
 
 function renderLastReceipt(receipt, clientMs) {
   const box = $("#lastReceipt");
   box.classList.remove("muted");
   box.innerHTML = `
-    <div><span class="r-seq">回执 #${receipt.seq}</span>
+    <div>
+      <span class="r-seq">回执 #${receipt.seq}</span>
       <span class="tag tag-ok" style="margin-left:8px">已确认写入</span>
       <span class="tag tag-blue" style="margin-left:6px">服务端等候 ${fmtMs(receipt.wait_ms)}</span>
       ${clientMs != null ? `<span class="tag tag-teal" style="margin-left:6px">页面往返 ${fmtMs(clientMs)}</span>` : ""}
+      <button class="btn btn-primary btn-sm" type="button" data-aof-pick="${receipt.seq}" style="margin-left:8px">核对这条落盘</button>
     </div>
     <div style="margin-top:6px"><b>内容：</b>${esc(receipt.message)}</div>
     <div class="muted" style="margin-top:4px;font-size:12px">${fmtTime(receipt.created_at)} · sha256: ${esc((receipt.payload_sha256 || "").slice(0, 16))}…</div>`;
@@ -608,6 +709,195 @@ $("#recoveryStopBtn").addEventListener("click", async () => {
     toast("恢复实例已停止", "info");
   } catch (err) { toast(err.message, "error"); }
 });
+
+/* ---------------- 重启前 AOF 落盘核对（WAITAOF） ---------------- */
+
+function stopAofElapsedTimer() {
+  if (aofElapsedTimer) { clearInterval(aofElapsedTimer); aofElapsedTimer = null; }
+  $("#aofConfirmTimer").textContent = "";
+}
+
+function startAofElapsedTimer(limitSeconds, startedAt) {
+  stopAofElapsedTimer();
+  const tick = () => {
+    const elapsed = (performance.now() - startedAt) / 1000;
+    $("#aofConfirmTimer").textContent = `已等待 ${elapsed.toFixed(1)}s / 时限 ${limitSeconds}s`;
+  };
+  tick();
+  aofElapsedTimer = setInterval(tick, 100);
+}
+
+function renderAofPending(seq, seconds) {
+  const box = $("#aofResult");
+  box.className = "aof-result aof-pending";
+  box.innerHTML = `
+    <div class="aof-banner aof-banner-pending">
+      <span class="aof-verdict-badge">⏳ 核对中</span>
+      <div>
+        <div class="aof-reason">正在核对回执 #${seq}：读取线上 <code>sample:rec:${seq}</code> 并比对原序号/载荷，随后等待 WAITAOF 本机刷盘确认…</div>
+        <div class="muted" style="margin-top:4px">最长等待 ${seconds} 秒；超时、断线或 Redis 重启都会给出“未确认”，可重新核对。等待期间页面其它操作与样例追加不受影响。</div>
+      </div>
+    </div>
+    <div class="aof-steps" id="aofStepsPending"></div>`;
+}
+
+function renderAofResult(c) {
+  const meta = AOF_VERDICT_META[c.verdict] || AOF_VERDICT_META.unconfirmed;
+  const box = $("#aofResult");
+  box.className = `aof-result aof-${c.verdict}`;
+
+  const wa = c.waitaof || {};
+  const waLine = wa.reply
+    ? `WAITAOF 返回 <b>[${wa.reply.join(", ")}]</b>（本机=${wa.local}，副本=${wa.replicas}）`
+    : "未执行 WAITAOF（比对未通过或能力缺失）";
+  const runLine = c.run_id_before || c.run_id_after
+    ? `run_id ${esc((c.run_id_before || "—").slice(0, 12))}${c.run_id_after && c.run_id_after !== c.run_id_before
+        ? ` → <b class="aof-run-changed">${esc(String(c.run_id_after).slice(0, 12))}</b>`
+        : `（${esc((c.run_id_before || "").slice(0, 12))}）`}`
+    : "";
+
+  const stagesHtml = (c.stages || []).map((s) => `
+    <div class="aof-step ${s.ok ? "ok" : "bad"}">
+      <span class="aof-step-icon">${s.ok ? "✓" : "✗"}</span>
+      <span class="aof-step-name">${esc(s.stage)}</span>
+      <span class="aof-step-msg">${esc(s.message)}</span>
+    </div>`).join("");
+
+  let payloadCompare = "";
+  if (c.verdict === "mismatch" && c.reason === "payload_mismatch") {
+    payloadCompare = `
+      <div class="aof-payload-cols">
+        <div><div class="aof-payload-title">回执原载荷（台账）</div><pre class="aof-payload">${esc(c.expected_payload || "")}</pre></div>
+        <div><div class="aof-payload-title">线上记录实际载荷</div><pre class="aof-payload aof-payload-live">${esc(c.live_payload || "")}</pre></div>
+      </div>`;
+  } else if (c.verdict === "mismatch" && c.reason === "missing") {
+    payloadCompare = `<div class="aof-payload-title">回执原载荷（台账）</div><pre class="aof-payload">${esc(c.expected_payload || "")}</pre>`;
+  }
+
+  box.innerHTML = `
+    <div class="aof-banner ${meta.banner}">
+      <div class="aof-banner-main">
+        <span class="aof-verdict-badge">${meta.icon} ${meta.text}</span>
+        <div class="aof-banner-text">
+          <div class="aof-reason">${esc(c.message || AOF_REASON_TEXT[c.reason] || c.reason)}</div>
+          <div class="aof-meta-line">
+            回执 <b>#${c.seq}</b> · 时限 ${c.max_wait_ms}ms · WAITAOF 等待 ${c.waited_ms != null ? c.waited_ms + "ms" : "—"} ·
+            总耗时 ${c.elapsed_ms ?? "—"}ms${c.redis_version ? ` · Redis ${esc(c.redis_version)}` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="aof-banner-side">
+        <span class="chip">${waLine}</span>
+        ${c.receipt_sha256 ? `<span class="chip">回执 sha256 ${esc(c.receipt_sha256.slice(0, 12))}…</span>` : ""}
+        ${c.live_sha256 ? `<span class="chip">线上 sha256 ${esc(c.live_sha256.slice(0, 12))}…</span>` : ""}
+        ${runLine ? `<span class="chip">${runLine}</span>` : ""}
+      </div>
+    </div>
+    <div class="aof-steps">${stagesHtml}</div>
+    ${payloadCompare}`;
+}
+
+function renderAofRequestError(err) {
+  const box = $("#aofResult");
+  box.className = "aof-result aof-unconfirmed";
+  box.innerHTML = `
+    <div class="aof-banner aof-banner-warn">
+      <div class="aof-banner-main">
+        <span class="aof-verdict-badge">? 未确认</span>
+        <div class="aof-banner-text">
+          <div class="aof-reason">核对请求未能完成：${esc(err.message)}</div>
+          <div class="muted" style="margin-top:4px">网络中断或后端繁忙时会出现；重新点击“核对落盘”即可从头重新核对。</div>
+        </div>
+      </div>
+    </div>`;
+}
+
+async function refreshAofHistory() {
+  const body = $("#aofHistoryBody");
+  if (!body) return;
+  let data;
+  try {
+    data = await api("/api/aof-confirm/checks?limit=10");
+  } catch { return; }
+  if (!data.checks || !data.checks.length) {
+    body.innerHTML = `<tr><td colspan="5" class="muted center">暂无核对记录</td></tr>`;
+    return;
+  }
+  body.innerHTML = data.checks.map((c) => {
+    const meta = AOF_VERDICT_META[c.verdict] || AOF_VERDICT_META.unconfirmed;
+    const detail = c.reason === "ok"
+      ? `WAITAOF [${c.local_acks ?? "?"}, ${c.replica_acks ?? "?"}] 本机刷盘已覆盖`
+      : (AOF_REASON_TEXT[c.reason] || c.reason || "");
+    return `
+      <tr>
+        <td class="time-cell">${fmtTime(c.created_at)}</td>
+        <td><span class="seq-badge">${c.seq}</span></td>
+        <td><span class="tag ${meta.cls}">${meta.icon} ${meta.text}</span></td>
+        <td><div class="aof-history-msg" title="${esc(c.message || detail)}">${esc(detail)}</div></td>
+        <td class="time-cell">${c.waited_ms != null ? `${Number(c.waited_ms).toFixed(0)} ms` : "—"}</td>
+      </tr>`;
+  }).join("");
+}
+
+$("#aofConfirmBtn").addEventListener("click", async () => {
+  if (aofInFlight) return;
+  const select = $("#aofReceiptSelect");
+  const seq = aofSelectedSeq || Number(select.value);
+  if (!Number.isInteger(seq) || seq < 1) {
+    toast("请先选择一条回执", "warn");
+    return;
+  }
+  let seconds = parseFloat($("#aofWaitSeconds").value);
+  if (!Number.isFinite(seconds) || seconds < 1) seconds = 1;
+  if (seconds > 120) seconds = 120;
+  $("#aofWaitSeconds").value = seconds;
+
+  aofInFlight = true;
+  setBusy($("#aofConfirmBtn"), true, "核对中…");
+  aofStartedAt = performance.now();
+  startAofElapsedTimer(seconds, aofStartedAt);
+  renderAofPending(seq, seconds);
+  try {
+    const data = await api("/api/aof-confirm", {
+      method: "POST",
+      body: { seq, max_wait_seconds: seconds },
+    });
+    const c = data.check;
+    renderAofResult(c);
+    if (c.verdict === "confirmed") {
+      toast(`回执 #${seq} 已确认落盘（WAITAOF ${(c.waitaof && c.waitaof.waited_ms) || "?"}ms）`, "ok", 6000);
+    } else if (c.verdict === "mismatch") {
+      toast(`回执 #${seq} 核对不符：${AOF_REASON_TEXT[c.reason] || c.reason}`, "error", 8000);
+    } else {
+      toast(`回执 #${seq} 本次未确认：${AOF_REASON_TEXT[c.reason] || c.reason}（可重查）`, "warn", 8000);
+    }
+    await Promise.all([refreshAofHistory(), refreshReceipts()]);
+  } catch (err) {
+    renderAofRequestError(err);
+    toast(`落盘核对失败：${err.message}`, "error", 7000);
+  } finally {
+    aofInFlight = false;
+    setBusy($("#aofConfirmBtn"), false);
+    stopAofElapsedTimer();
+  }
+});
+
+function renderAofCapability(redisStatus) {
+  const tag = $("#aofCapabilityTag");
+  if (!tag) return;
+  if (!redisStatus || !redisStatus.reachable) {
+    tag.className = "tag tag-danger";
+    tag.textContent = "线上 Redis 不可达";
+    return;
+  }
+  if (redisStatus.waitaof_supported) {
+    tag.className = "tag tag-ok";
+    tag.textContent = `WAITAOF 可用 · Redis ${redisStatus.redis_version}`;
+  } else {
+    tag.className = "tag tag-danger";
+    tag.textContent = `Redis ${redisStatus.redis_version || "?"} 不支持 WAITAOF（需 7.2+）`;
+  }
+}
 
 /* ---------------- 初始化与轮询 ---------------- */
 

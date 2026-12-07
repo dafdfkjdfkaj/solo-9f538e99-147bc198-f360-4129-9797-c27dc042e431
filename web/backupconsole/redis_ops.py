@@ -23,7 +23,7 @@ RECORD_PREFIX = "sample:rec:"
 
 
 def make_client(host=None, port=None, db=None, password=None, decode_responses=True,
-                socket_timeout=None):
+                socket_timeout=None, socket_connect_timeout=None):
     return redis.Redis(
         host=host or config.REDIS_HOST,
         port=int(port or config.REDIS_PORT),
@@ -31,7 +31,7 @@ def make_client(host=None, port=None, db=None, password=None, decode_responses=T
         password=password if password is not None else config.REDIS_PASSWORD,
         decode_responses=decode_responses,
         socket_timeout=socket_timeout or config.REDIS_SOCKET_TIMEOUT,
-        socket_connect_timeout=config.REDIS_SOCKET_TIMEOUT,
+        socket_connect_timeout=socket_connect_timeout or config.REDIS_SOCKET_TIMEOUT,
         health_check_interval=30,
     )
 
@@ -41,6 +41,28 @@ def ping(client) -> bool:
         return bool(client.ping())
     except redis.RedisError:
         return False
+
+
+def parse_redis_version(version):
+    """把 '7.4.12' / '7.0.15-...' 解析为 (major, minor, patch)；失败返回 None。"""
+    if not version:
+        return None
+    head = str(version).split("-", 1)[0].split(".")
+    try:
+        nums = tuple(int(p) for p in head[:3])
+    except ValueError:
+        return None
+    if len(nums) < 2:
+        return None
+    if len(nums) == 2:
+        nums = nums + (0,)
+    return nums
+
+
+def waitaof_supported(version) -> bool:
+    """WAITAOF 自 Redis 7.2.0 起提供（见 Redis 源码 commands.def since=7.2.0）。"""
+    parsed = parse_redis_version(version)
+    return bool(parsed and parsed[:2] >= (7, 2))
 
 
 def server_status(client) -> dict:
@@ -62,9 +84,11 @@ def server_status(client) -> dict:
         except (TypeError, ValueError):
             return 0
 
+    version = info.get("redis_version")
     return {
         "reachable": True,
-        "redis_version": info.get("redis_version"),
+        "redis_version": version,
+        "waitaof_supported": waitaof_supported(version),
         "redis_mode": info.get("redis_mode"),
         "uptime_seconds": _int("uptime_in_seconds"),
         "connected_clients": _int("connected_clients"),
